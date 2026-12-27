@@ -2173,6 +2173,176 @@ store_change(bool update, bool src, ItemPointer tid, const char *k, int klen, in
 		elog(ERROR, "a locked row was changed by somebody else (%d)", cur.res);
 }
 
+/*
+ * A Source row whose identity one of VDB's own rows holds does not count: the
+ * Source took a key VDB had already used, and VDB's row stands for it. Nothing
+ * is written for that; it is looked up in the table's unique index on the
+ * identity columns, so it ends when VDB's row goes. Unique checks against the
+ * Source do not ask this: a row being inserted holds its key already.
+ */
+typedef struct
+{
+	int			n;				/* identity columns; 0: nothing to look for */
+	int			col[INDEX_MAX_KEYS];	/* their positions, in the key's order */
+}			Identity;
+
+static Identity
+gidentity(void)
+{
+	Identity	id = {0};
+	int			n = pq_getmsgint(&in, 4);
+
+	for (int i = 0; i < n; i++)
+	{
+		int			c = pq_getmsgint(&in, 4);
+
+		if (i < INDEX_MAX_KEYS)
+			id.col[i] = c;
+	}
+	id.n = n <= INDEX_MAX_KEYS ? n : 0;
+	return id;
+}
+
+/* the btree that is unique on exactly the identity columns, or NULL */
+static Relation
+identity_index(Relation r, const Identity *id)
+{
+	List	   *all = RelationGetIndexList(r);
+	Relation	found = NULL;
+	ListCell   *c;
+
+	foreach(c, all)
+	{
+		Relation	i = index_open(lfirst_oid(c), AccessShareLock);
+		Form_pg_index x = i->rd_index;
+		int			same = 0;
+
+		if (i->rd_rel->relam == BTREE_AM_OID && x->indisunique && x->indisvalid && x->indnkeyatts == id->n &&
+			RelationGetIndexPredicate(i) == NIL)
+			for (int k = 0; k < id->n; k++)
+				for (int j = 0; j < id->n; j++)
+					same += x->indkey.values[k] == id->col[j] + 1;
+		if (same == id->n)
+		{
+			found = i;
+			break;
+		}
+		index_close(i, AccessShareLock);
+	}
+	list_free(all);
+	return found;
+}
+
+/* does a row of r that snapshot s sees hold the identity in key k? */
+static bool
+held(Relation r, Relation idx, const Identity *id, const char *k, int n, Snapshot s)
+{
+	Datum		v[INDEX_MAX_KEYS];
+	ScanKeyData keys[INDEX_MAX_KEYS];
+	const char *p = k + 1,
+			   *end = k + n;
+	IndexScanDesc scan;
+	bool		found = false;
+
+	if (n < 1 || k[0] != 'k')
+		return false;			/* a whole row: there is no key to hold */
+	for (int i = 0; i < id->n; i++)
+	{
+		Form_pg_attribute a = TupleDescAttr(RelationGetDescr(r), id->col[i]);
+		uint32		len;
+		char	   *text;
+		TypeIO	   *io;
+		Oid			f,
+					param;
+
+		if (end - p < 4)
+			return false;
+		memcpy(&len, p, 4);
+		len = pg_ntoh32(len);
+		p += 4;
+		if (len > (uint32) (end - p))
+			return false;
+		text = pnstrdup(p, len);
+		p += len;
+		if ((io = type_io(a->atttypid)) != NULL)
+			v[i] = InputFunctionCall(&io->in, text, io->param, a->atttypmod);
+		else
+		{
+			getTypeInputInfo(a->atttypid, &f, &param);
+			v[i] = OidInputFunctionCall(f, text, param, a->atttypmod);
+		}
+	}
+	for (int i = 0; i < id->n; i++)
+		for (int j = 0; j < id->n; j++)
+			if (idx->rd_index->indkey.values[i] == id->col[j] + 1)
+			{
+				Oid			t = idx->rd_opcintype[i];
+				Oid			eq = get_opfamily_member(idx->rd_opfamily[i], t, t, BTEqualStrategyNumber);
+
+				ScanKeyEntryInitialize(&keys[i], 0, i + 1, BTEqualStrategyNumber, t,
+									   idx->rd_indcollation[i], get_opcode(eq), v[j]);
+			}
+	/* nbtree itself: the table's own index methods bring the Source's rows in */
+	scan = nbt.ambeginscan(idx, id->n, 0);
+	scan->heapRelation = r;
+	scan->xs_snapshot = s;
+	scan->parallel_scan = NULL;
+	nbt.amrescan(scan, keys, id->n, NULL, 0);
+	while (!found && nbt.amgettuple(scan, ForwardScanDirection))
+	{
+		ItemPointerData tid = scan->xs_heaptid;
+		Buffer		buf = ReadBuffer(r, ItemPointerGetBlockNumber(&tid));
+		HeapTupleData t;
+		bool		dead;
+
+		LockBuffer(buf, BUFFER_LOCK_SHARE);
+		found = heap_hot_search_buffer(&tid, r, buf, s, &t, &dead, true);
+		UnlockReleaseBuffer(buf);
+	}
+	nbt.amendscan(scan);
+	IndexScanEnd(scan);
+	return found;
+}
+
+/* the keys VDB's own rows hold, as Go writes them, until there are more than most */
+static uint32
+held_keys(StringInfo out, Relation r, const Identity *id, Snapshot s, uint32 n, uint32 most)
+{
+	TupleTableSlot *slot = MakeSingleTupleTableSlot(RelationGetDescr(r), &TTSOpsBufferHeapTuple);
+	TableScanDesc scan = heap->scan_begin(r, s, 0, NULL, NULL, SO_TYPE_SEQSCAN | SO_ALLOW_PAGEMODE);
+	int			lvl = fixed_text();
+	StringInfoData k;
+
+	initStringInfo(&k);
+	while (n <= most && heap->scan_getnextslot(scan, ForwardScanDirection, slot))
+	{
+		bool		null = false;
+
+		resetStringInfo(&k);
+		pq_sendbyte(&k, 'k');
+		for (int i = 0; i < id->n && !null; i++)
+		{
+			Datum		v = slot_getattr(slot, id->col[i] + 1, &null);
+
+			if (!null)
+			{
+				char	   *text = to_text(TupleDescAttr(RelationGetDescr(r), id->col[i])->atttypid, v);
+
+				sstr(&k, text);
+				pfree(text);
+			}
+		}
+		if (null)
+			continue;
+		sbytes(out, k.data, k.len);
+		n++;
+	}
+	AtEOXact_GUC(true, lvl);
+	heap->scan_end(scan);
+	ExecDropSingleTupleTableSlot(slot);
+	return n;
+}
+
 /* one storage step Go asks for */
 static void
 step(StringInfo out)
@@ -2184,7 +2354,9 @@ step(StringInfo out)
 	{
 		case 'h':				/* which of these Source rows are hidden? */
 			{
+				Identity	id = gidentity();
 				int			n = pq_getmsgint(&in, 4);
+				Relation	idx = NULL;
 				TList		l;
 				bool		all;
 				TransactionId deleting = InvalidTransactionId;
@@ -2193,6 +2365,8 @@ step(StringInfo out)
 				tl_open(&l, r, AccessShareLock);
 				all = tl_emptied(&l, r, cur.snap, &deleting);
 				f = all ? NULL : sieve_for(&l, cur.snap, n);
+				if (id.n > 0 && cur.snap->snapshot_type == SNAPSHOT_MVCC && RelationGetNumberOfBlocks(r) > 0)
+					idx = identity_index(r, &id);
 				for (int i = 0; i < n; i++)
 				{
 					int			len;
@@ -2205,12 +2379,13 @@ step(StringInfo out)
 
 						if (bloom_lacks_element(f, (unsigned char *) &h, sizeof(h)))
 						{
-							pq_sendbyte(out, false);
+							pq_sendbyte(out, idx && held(r, idx, &id, k, len, cur.snap));
 							pfree(k);
 							continue;
 						}
 					}
-					pq_sendbyte(out, all || tl_hidden(&l, r, k, len, cur.snap, &x));
+					pq_sendbyte(out, all || tl_hidden(&l, r, k, len, cur.snap, &x) ||
+								(idx && held(r, idx, &id, k, len, cur.snap)));
 					if (TransactionIdIsValid(x) && cur.snap->snapshot_type == SNAPSHOT_DIRTY && cur.ndirty < 64)
 					{
 						cur.dirtyh[cur.ndirty] = keyhash(k, len);
@@ -2218,11 +2393,14 @@ step(StringInfo out)
 					}
 					pfree(k);
 				}
+				if (idx)
+					index_close(idx, AccessShareLock);
 				tl_close(&l);
 				break;
 			}
 		case 'k':				/* every hidden key, unless there are too many */
 			{
+				Identity	id = gidentity();
 				uint32		most = pq_getmsgint(&in, 4),
 							n = 0;
 				Relation	l = table_open(touched_oid(r->rd_id, 't'), AccessShareLock);
@@ -2256,6 +2434,8 @@ step(StringInfo out)
 				table_endscan(scan);
 				ExecDropSingleTupleTableSlot(slot);
 				table_close(l, NoLock);
+				if (!all && id.n > 0 && RelationGetNumberOfBlocks(r) > 0)
+					n = held_keys(out, r, &id, cur.snap, n, most);
 				out->data[at] = all ? 1 : n > most ? 2 : 0;
 				n = pg_hton32(n);
 				memcpy(out->data + at + 1, &n, 4);
@@ -2528,7 +2708,8 @@ s_cols(StringInfo b, Bitmapset *cols)
 
 /*
  * What is known about all of the Source's rows at once: 1 if nobody has ever
- * changed one, so that Go need not ask which are hidden; 2 if all are hidden.
+ * changed one and VDB holds no row of its own, so that Go need not ask which
+ * are hidden; 2 if all are hidden.
  */
 static int
 untouched(Relation r, Snapshot s)
@@ -2541,7 +2722,9 @@ untouched(Relation r, Snapshot s)
 	t = table_open(touched_oid(r->rd_id, 't'), AccessShareLock);
 	res = RelationGetNumberOfBlocks(t) == 0;
 	table_close(t, NoLock);
-	if (!res)
+	if (res)
+		res = RelationGetNumberOfBlocks(r) == 0;
+	else
 	{
 		TList		l;
 
