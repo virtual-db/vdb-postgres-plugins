@@ -2233,9 +2233,12 @@ identity_index(Relation r, const Identity *id)
 	return found;
 }
 
-/* does a row of r that snapshot s sees hold the identity in key k? */
+/*
+ * Does a row of r that snapshot s sees hold the identity in key k? "holder",
+ * if not NULL, gets that row.
+ */
 static bool
-held(Relation r, Relation idx, const Identity *id, const char *k, int n, Snapshot s)
+held(Relation r, Relation idx, const Identity *id, const char *k, int n, Snapshot s, TupleTableSlot *holder)
 {
 	Datum		v[INDEX_MAX_KEYS];
 	ScanKeyData keys[INDEX_MAX_KEYS];
@@ -2297,11 +2300,29 @@ held(Relation r, Relation idx, const Identity *id, const char *k, int n, Snapsho
 
 		LockBuffer(buf, BUFFER_LOCK_SHARE);
 		found = heap_hot_search_buffer(&tid, r, buf, s, &t, &dead, true);
+		if (found && holder)
+			ExecForceStoreHeapTuple(heap_copytuple(&t), holder, true);
 		UnlockReleaseBuffer(buf);
 	}
 	nbt.amendscan(scan);
 	IndexScanEnd(scan);
 	return found;
+}
+
+/*
+ * The answer for one Source row: 0, it counts; 1, a change hides it; 2, only
+ * VDB's row that holds its key does, and that row follows.
+ */
+static void
+s_hidden(StringInfo out, Relation r, Relation idx, const Identity *id, const char *k, int n, bool changed, TupleTableSlot *holder)
+{
+	if (changed || !idx || !held(r, idx, id, k, n, cur.snap, holder))
+		pq_sendbyte(out, changed);
+	else
+	{
+		pq_sendbyte(out, 2);
+		srow(out, r, holder);
+	}
 }
 
 /* the keys VDB's own rows hold, as Go writes them, until there are more than most */
@@ -2361,6 +2382,7 @@ step(StringInfo out)
 				bool		all;
 				TransactionId deleting = InvalidTransactionId;
 				bloom_filter *f;
+				TupleTableSlot *holder = MakeSingleTupleTableSlot(RelationGetDescr(r), &TTSOpsHeapTuple);
 
 				tl_open(&l, r, AccessShareLock);
 				all = tl_emptied(&l, r, cur.snap, &deleting);
@@ -2379,13 +2401,12 @@ step(StringInfo out)
 
 						if (bloom_lacks_element(f, (unsigned char *) &h, sizeof(h)))
 						{
-							pq_sendbyte(out, idx && held(r, idx, &id, k, len, cur.snap));
+							s_hidden(out, r, idx, &id, k, len, false, holder);
 							pfree(k);
 							continue;
 						}
 					}
-					pq_sendbyte(out, all || tl_hidden(&l, r, k, len, cur.snap, &x) ||
-								(idx && held(r, idx, &id, k, len, cur.snap)));
+					s_hidden(out, r, idx, &id, k, len, all || tl_hidden(&l, r, k, len, cur.snap, &x), holder);
 					if (TransactionIdIsValid(x) && cur.snap->snapshot_type == SNAPSHOT_DIRTY && cur.ndirty < 64)
 					{
 						cur.dirtyh[cur.ndirty] = keyhash(k, len);
@@ -2396,6 +2417,7 @@ step(StringInfo out)
 				if (idx)
 					index_close(idx, AccessShareLock);
 				tl_close(&l);
+				ExecDropSingleTupleTableSlot(holder);
 				break;
 			}
 		case 'k':				/* every hidden key, unless there are too many */
