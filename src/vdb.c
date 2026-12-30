@@ -24,6 +24,8 @@
 #include "access/tableam.h"
 #include "access/twophase.h"
 #include "access/xact.h"
+#include "catalog/heap.h"
+#include "catalog/pg_inherits.h"
 #include "catalog/index.h"
 #include "catalog/namespace.h"
 #include "catalog/objectaccess.h"
@@ -55,6 +57,8 @@
 #include "rewrite/rewriteManip.h"
 #include "tcop/pquery.h"
 #include "tcop/tcopprot.h"
+#include "commands/defrem.h"
+#include "commands/tablecmds.h"
 #include "tcop/utility.h"
 #include "utils/portal.h"
 #include "storage/bufmgr.h"
@@ -1094,28 +1098,37 @@ srow(StringInfo b, Relation r, TupleTableSlot *slot)
 	AtEOXact_GUC(true, lvl);
 }
 
+/*
+ * While ALTER TABLE rewrites a table, the catalog has the new columns but the
+ * scan of the old rows still wants the old ones: these, for the table they
+ * belong to.
+ */
+static bool altering;
+static Oid	old_rel;
+static TupleDesc old_desc;
+
 /* read a row of values from "in" as a tuple */
 static HeapTuple
 gvals(Relation r)
 {
-	TupleDesc	d = RelationGetDescr(r);
+	TupleDesc	d = old_desc && old_rel == r->rd_id ? old_desc : RelationGetDescr(r);
 	Datum	   *v = palloc0(sizeof(Datum) * d->natts);
 	bool	   *nu = palloc0(d->natts);
 	HeapTuple	t;
 
 	for (int i = 0; i < d->natts; i++)
+		nu[i] = true;
+	for (int i = 0; i < RelationGetNumberOfAttributes(r); i++)
 	{
-		Form_pg_attribute a = TupleDescAttr(d, i);
+		Form_pg_attribute a = i < d->natts ? TupleDescAttr(d, i) : NULL;
 		char	   *s = gstr();
 		TypeIO	   *io;
 		Oid			f,
 					p;
 
-		if (!s || a->attisdropped)
-		{
-			nu[i] = true;
+		if (i >= d->natts || !s || a->attisdropped)
 			continue;
-		}
+		nu[i] = false;
 		if ((io = type_io(a->atttypid)) != NULL)
 			v[i] = InputFunctionCall(&io->in, s, io->param, a->atttypmod);
 		else
@@ -3613,6 +3626,11 @@ t_next(TableScanDesc s, ScanDirection dir, TupleTableSlot *slot)
 		ExecStoreAllNullTuple(slot);
 		return true;
 	}
+	if (altering && slot->tts_tupleDescriptor != RelationGetDescr(s->rs_rd))
+	{
+		old_rel = s->rs_rd->rd_id;
+		old_desc = slot->tts_tupleDescriptor;
+	}
 	if (!t->read)
 	{
 		StringInfoData b;
@@ -3653,6 +3671,7 @@ t_next(TableScanDesc s, ScanDirection dir, TupleTableSlot *slot)
 		return false;
 	}
 	store_src(t->p.src[t->at].t, slot);
+	old_desc = NULL;
 	if (run.keep != KEEP_NONE)
 	{
 		if (wish_for(s->rs_rd, s->rs_snapshot) && wish->ps->plan->qual != NIL)
@@ -6272,11 +6291,171 @@ copy_by_row(PlannedStmt *p)
 	return p;
 }
 
+typedef struct
+{
+	Oid			rel;
+	RelFileNumber file;
+} Storage;
+
+/* the mirrored tables an ALTER TABLE names, and where their rows are now */
+static List *
+storage_before(AlterTableStmt *a)
+{
+	Oid			rel = a->relation ? RangeVarGetRelid(a->relation, NoLock, true) : InvalidOid;
+	List	   *all = NIL;
+	ListCell   *l;
+
+	if (!OidIsValid(rel))
+		return NIL;
+	LockRelationOid(rel, AlterTableGetLockLevel(a->cmds));
+	foreach(l, find_all_inheritors(rel, AlterTableGetLockLevel(a->cmds), NULL))
+	{
+		Relation	r = try_relation_open(lfirst_oid(l), NoLock);
+
+		if (!r)
+			continue;
+		if (is_vdb(r) && mirrored(r))
+		{
+			Storage    *s = palloc(sizeof(Storage));
+
+			s->rel = r->rd_id;
+			s->file = r->rd_locator.relNumber;
+			all = lappend(all, s);
+		}
+		relation_close(r, NoLock);
+	}
+	return all;
+}
+
+/*
+ * A rewrite copies the rows, the Source's among them, into new storage, which
+ * takes the table's place. From then on the Source's rows are gone, as after a
+ * TRUNCATE; the copies are VDB's own.
+ */
+static void
+storage_after(List *before)
+{
+	ListCell   *l;
+
+	foreach(l, before)
+	{
+		Storage    *s = lfirst(l);
+		Relation	r = try_relation_open(s->rel, NoLock);
+
+		if (!r)
+			continue;
+		if (r->rd_locator.relNumber != s->file)
+			truncated(r);
+		relation_close(r, NoLock);
+	}
+}
+
+/*
+ * A column added with a default is not written into the rows that were there:
+ * the catalog holds the value for them. VACUUM FULL and CLUSTER drop it, as
+ * they write every row they copy in full, but they copy none of the Source's,
+ * which still need it. So it is noted before and put back after.
+ */
+typedef struct
+{
+	Oid			rel;
+	AttrNumber	col;
+	Datum		value;
+} Missing;
+
+static bool
+rewrites_in_place(Node *n)
+{
+	ListCell   *l;
+
+	if (IsA(n, ClusterStmt))
+		return true;
+	if (IsA(n, VacuumStmt))
+		foreach(l, ((VacuumStmt *) n)->options)
+			if (strcmp(((DefElem *) lfirst(l))->defname, "full") == 0 && defGetBoolean(lfirst(l)))
+			return true;
+	return false;
+}
+
+static List *
+missing_before(MemoryContext keep)
+{
+	Relation	c = table_open(RelationRelationId, AccessShareLock);
+	SysScanDesc s = systable_beginscan(c, InvalidOid, false, NULL, 0, NULL);
+	List	   *rels = NIL,
+			   *all = NIL;
+	HeapTuple	t;
+	ListCell   *l;
+
+	while (HeapTupleIsValid(t = systable_getnext(s)))
+		rels = lappend_oid(rels, ((Form_pg_class) GETSTRUCT(t))->oid);
+	systable_endscan(s);
+	table_close(c, AccessShareLock);
+	foreach(l, rels)
+	{
+		Relation	r = lfirst_oid(l) < FirstNormalObjectId ? NULL : try_relation_open(lfirst_oid(l), AccessShareLock);
+
+		if (!r)
+			continue;
+		for (int i = 0; is_vdb(r) && mirrored(r) && i < RelationGetNumberOfAttributes(r); i++)
+		{
+			Form_pg_attribute a = TupleDescAttr(RelationGetDescr(r), i);
+			bool		nul;
+			Datum		v;
+			MemoryContext was;
+			Missing    *m;
+
+			if (a->attisdropped || !a->atthasmissing)
+				continue;
+			v = getmissingattr(RelationGetDescr(r), i + 1, &nul);
+			if (nul)
+				continue;
+			was = MemoryContextSwitchTo(keep);
+			m = palloc(sizeof(Missing));
+			m->rel = r->rd_id;
+			m->col = i + 1;
+			m->value = datumCopy(v, a->attbyval, a->attlen);
+			all = lappend(all, m);
+			MemoryContextSwitchTo(was);
+		}
+		relation_close(r, AccessShareLock);
+	}
+	return all;
+}
+
+static void
+missing_after(List *before)
+{
+	ListCell   *l;
+
+	PushActiveSnapshot(GetTransactionSnapshot());
+	foreach(l, before)
+	{
+		Missing    *m = lfirst(l);
+		Relation	r = try_relation_open(m->rel, NoLock);
+
+		if (!r)
+			continue;
+		if (!TupleDescAttr(RelationGetDescr(r), m->col - 1)->atthasmissing)
+		{
+			LockRelationOid(m->rel, AccessExclusiveLock);
+			StoreAttrMissingVal(r, m->col, m->value);
+			CommandCounterIncrement();
+		}
+		relation_close(r, NoLock);
+	}
+	PopActiveSnapshot();
+}
+
 static void
 utility_hook(PlannedStmt *p, const char *text, bool keep, ProcessUtilityContext c, ParamListInfo params, QueryEnvironment *env, DestReceiver *dest, QueryCompletion *qc)
 {
 	bool		aborted = IsAbortedTransactionBlockState(),
-				follows;
+				follows,
+				was_altering = altering;
+	List	   *stored = NIL,
+			   *missing = NIL;
+	MemoryContext noted = NULL;
 
 	if (c == PROCESS_UTILITY_TOPLEVEL)
 		said_begins(text, p->stmt_location, p->stmt_len);
@@ -6291,12 +6470,39 @@ utility_hook(PlannedStmt *p, const char *text, bool keep, ProcessUtilityContext 
 	depth++;
 	PG_TRY();
 	{
+		if (client && !aborted && IsA(p->utilityStmt, AlterTableStmt))
+		{
+			stored = storage_before((AlterTableStmt *) p->utilityStmt);
+			altering = stored != NIL;
+		}
+		if (client && !aborted && rewrites_in_place(p->utilityStmt))
+		{
+			/* VACUUM ends transactions, and with them what they hold */
+			noted = AllocSetContextCreate(TopMemoryContext, "vdb missing values", ALLOCSET_SMALL_SIZES);
+			missing = missing_before(noted);
+		}
 		if (prev_utility)
 			prev_utility(p, text, keep, c, params, env, dest, qc);
 		else
 			standard_ProcessUtility(p, text, keep, c, params, env, dest, qc);
 		if (IsA(p->utilityStmt, CopyStmt))
 			flush_and_hear();
+		if (stored)
+			storage_after(stored);
+		if (missing)
+			missing_after(missing);
+		/*
+		 * REFRESH writes a new table and swaps it in: the old one hears
+		 * nothing, so say here that its Source rows are gone.
+		 */
+		if (client && IsA(p->utilityStmt, RefreshMatViewStmt) && !((RefreshMatViewStmt *) p->utilityStmt)->concurrent)
+		{
+			Relation	r = table_openrv(((RefreshMatViewStmt *) p->utilityStmt)->relation, NoLock);
+
+			if (is_vdb(r) && mirrored(r))
+				truncated(r);
+			table_close(r, NoLock);
+		}
 		if (depth == 1 && (redefined || dropped))
 			ddl_say();
 		if (client)
@@ -6305,6 +6511,10 @@ utility_hook(PlannedStmt *p, const char *text, bool keep, ProcessUtilityContext 
 	PG_FINALLY();
 	{
 		depth--;
+		altering = was_altering;
+		old_desc = NULL;
+		if (noted)
+			MemoryContextDelete(noted);
 	}
 	PG_END_TRY();
 	if (depth > 0 || !said.on)
